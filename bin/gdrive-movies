@@ -194,9 +194,43 @@ cmd_unmount() {
   notify_info "Google Drive safely unmounted from $MOUNT_DIR."
 }
 
+list_cached_entries() {
+  local meta_root="${1:-$CACHE_DIR/vfsMeta}"
+  [[ -d "$meta_root" ]] || return 0
+
+  local files=() entry
+  while IFS= read -r -d '' entry; do
+    files+=("$entry")
+  done < <(find "$meta_root" -type f -print0 2>/dev/null | sort -z)
+
+  (( ${#files[@]} > 0 )) || return 0
+
+  printf 'Cached entries:\n'
+  local rel line
+  for entry in "${files[@]}"; do
+    rel="${entry#"$meta_root"/}"
+    if [[ "$meta_root" == "$CACHE_DIR/vfsMeta" ]]; then
+      rel="${rel#*/}"
+    fi
+    if command -v jq >/dev/null 2>&1; then
+      line=$(jq -r --arg name "$rel" '
+        ([.Rs[]?.Size] | add // 0) as $c |
+        (.Size // 0) as $t |
+        "  - \($name) (\($c / 1048576 | floor) MiB / \($t / 1048576 | floor) MiB, \(if $t > 0 then ($c * 100 / $t | floor) else 100 end)%)"
+      ' "$entry" 2>/dev/null || true)
+      if [[ -n "$line" ]]; then
+        printf '%s\n' "$line"
+        continue
+      fi
+    fi
+    printf '  - %s\n' "$rel"
+  done
+}
+
 cmd_status() {
   if ! is_fuse_mounted; then
     printf 'Status: Not mounted (%s)\n' "$MOUNT_DIR"
+    list_cached_entries "$CACHE_DIR/vfsMeta"
     return 0
   fi
 
@@ -206,10 +240,12 @@ cmd_status() {
   fi
 
   printf 'Status: Mounted at %s\n' "$MOUNT_DIR"
-  local stats
+  local stats meta_dir=""
   if stats=$(query_vfs_stats); then
     jq -r '.diskCache | "Cache used: \((.bytesUsed / 1048576) | floor) MiB (\(.files) cached entries)\nUploads active: \(.uploadsInProgress // 0), queued: \(.uploadsQueued // 0)"' <<<"$stats"
+    meta_dir=$(jq -r '.diskCache.pathMeta // empty' <<<"$stats")
   fi
+  list_cached_entries "${meta_dir:-$CACHE_DIR/vfsMeta}"
 }
 
 cmd_clear_cache() {
