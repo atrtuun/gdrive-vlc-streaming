@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Unmount Google Drive Movies
+Comment=Safely flush uploads and unmount ~/GDrive
+Exec=@BIN_DIR@/gdrive-unmount
+Icon=media-eject-symbolic
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=gdrive;google drive;movies;vlc;rclone;unmount;eject;
+StartupNotify=false

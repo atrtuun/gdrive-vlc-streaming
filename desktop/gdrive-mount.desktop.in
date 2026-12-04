@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mount Google Drive Movies
+Comment=Mount ~/GDrive on demand for VLC movie streaming
+Exec=@BIN_DIR@/gdrive-mount --open
+Icon=folder-videos
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=gdrive;google drive;movies;vlc;rclone;mount;
+StartupNotify=false

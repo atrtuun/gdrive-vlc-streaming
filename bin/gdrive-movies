@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+# On-demand Google Drive mount/unmount helper optimized for VLC movie streaming.
+
+set -euo pipefail
+
+if [[ -z "${RCLONE_BIN:-}" ]]; then
+  if [[ -x "$HOME/.local/bin/rclone" ]]; then
+    RCLONE_BIN="$HOME/.local/bin/rclone"
+  else
+    RCLONE_BIN="$(command -v rclone 2>/dev/null || echo "$HOME/.local/bin/rclone")"
+  fi
+fi
+REMOTE_NAME="${GDRIVE_REMOTE:-gdrive}"
+MOUNT_DIR="${GDRIVE_MOUNT_DIR:-$HOME/GDrive}"
+LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/rclone-gdrive.log"
+RC_SOCK="${XDG_RUNTIME_DIR:-/tmp}/rclone-gdrive.sock"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rclone"
+CACHE_MAX_SIZE="${GDRIVE_CACHE_SIZE:-5G}"
+
+has_gui() {
+  [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]
+}
+
+notify_info() {
+  local msg="$1"
+  printf '%s\n' "$msg"
+  if has_gui && command -v notify-send >/dev/null 2>&1; then
+    notify-send -i folder-videos "Google Drive Movies" "$msg" || true
+  fi
+}
+
+notify_error() {
+  local msg="$1"
+  printf 'Error: %s\n' "$msg" >&2
+  if has_gui; then
+    if command -v zenity >/dev/null 2>&1; then
+      zenity --error --title="Google Drive Movies" --text="$msg" --width=420 >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+      notify-send -u critical -i dialog-error "Google Drive Movies" "$msg" || true
+    fi
+  fi
+}
+
+is_fuse_mounted() {
+  awk -v mp="$MOUNT_DIR" '$2 == mp && $3 ~ /^fuse/ {found=1} END {exit !found}' /proc/mounts
+}
+
+is_mount_healthy() {
+  is_fuse_mounted && timeout 3 stat "$MOUNT_DIR" >/dev/null 2>&1
+}
+
+open_in_file_manager() {
+  if has_gui && command -v xdg-open >/dev/null 2>&1; then
+    nohup xdg-open "$MOUNT_DIR" >/dev/null 2>&1 &
+  fi
+}
+
+remote_exists() {
+  "$RCLONE_BIN" listremotes 2>/dev/null | grep -qx "${REMOTE_NAME}:"
+}
+
+query_vfs_stats() {
+  [[ -S "$RC_SOCK" ]] || return 1
+  "$RCLONE_BIN" rc --unix-socket "$RC_SOCK" vfs/stats 2>/dev/null
+}
+
+wait_for_uploads() {
+  local stats in_progress queued waited=0 max_wait=30
+
+  stats=$(query_vfs_stats) || return 0
+  read -r in_progress queued < <(
+    jq -r '.diskCache | "\(.uploadsInProgress // 0) \(.uploadsQueued // 0)"' <<<"$stats"
+  )
+
+  if (( in_progress == 0 && queued == 0 )); then
+    return 0
+  fi
+
+  notify_info "Waiting for pending Google Drive uploads to finish (${in_progress} active, ${queued} queued)..."
+  while (( waited < max_wait )); do
+    sleep 1
+    ((waited += 1))
+    stats=$(query_vfs_stats) || return 0
+    read -r in_progress queued < <(
+      jq -r '.diskCache | "\(.uploadsInProgress // 0) \(.uploadsQueued // 0)"' <<<"$stats"
+    )
+    if (( in_progress == 0 && queued == 0 )); then
+      return 0
+    fi
+  done
+
+  notify_error "Uploads are still in progress (${in_progress} active, ${queued} queued). Unmount cancelled to protect your files."
+  return 1
+}
+
+cmd_mount() {
+  local open_after=false
+  if [[ "${1:-}" == "--open" ]]; then
+    open_after=true
+  fi
+
+  if [[ ! -x "$RCLONE_BIN" ]]; then
+    notify_error "rclone not found at $RCLONE_BIN"
+    exit 1
+  fi
+
+  mkdir -p "$MOUNT_DIR" "$(dirname "$LOG_FILE")"
+
+  if is_mount_healthy; then
+    notify_info "Google Drive is already mounted at $MOUNT_DIR"
+    if $open_after; then
+      open_in_file_manager
+    fi
+    return 0
+  fi
+
+  # Clean up stale FUSE transport endpoint from an unexpected crash.
+  if is_fuse_mounted; then
+    fusermount3 -uz "$MOUNT_DIR" 2>/dev/null || true
+    sleep 0.5
+  fi
+
+  if ! remote_exists; then
+    notify_error "Remote '${REMOTE_NAME}:' is not configured yet."$'\n'"Run 'rclone config' in terminal first to connect your Google Drive."
+    exit 1
+  fi
+
+  rm -f "$RC_SOCK"
+
+  "$RCLONE_BIN" mount "${REMOTE_NAME}:" "$MOUNT_DIR" \
+    --vfs-cache-mode full \
+    --vfs-cache-max-size "$CACHE_MAX_SIZE" \
+    --vfs-cache-max-age 24h \
+    --vfs-read-ahead 64M \
+    --vfs-read-chunk-size 16M \
+    --vfs-read-chunk-size-limit 128M \
+    --vfs-fast-fingerprint \
+    --vfs-write-back 5s \
+    --dir-cache-time 30m \
+    --poll-interval 1m \
+    --drive-chunk-size 64M \
+    --drive-skip-gdocs \
+    --contimeout 15s \
+    --timeout 60s \
+    --rc --rc-no-auth --rc-addr "unix://$RC_SOCK" \
+    --log-file "$LOG_FILE" --log-level NOTICE \
+    --daemon --daemon-wait 20s
+
+  notify_info "Google Drive mounted at $MOUNT_DIR (VFS cache limit: $CACHE_MAX_SIZE)"
+  if $open_after; then
+    open_in_file_manager
+  fi
+}
+
+cmd_unmount() {
+  if ! is_fuse_mounted; then
+    rm -f "$RC_SOCK"
+    notify_info "Google Drive is not currently mounted."
+    return 0
+  fi
+
+  if ! timeout 3 stat "$MOUNT_DIR" >/dev/null 2>&1; then
+    fusermount3 -uz "$MOUNT_DIR"
+    rm -f "$RC_SOCK"
+    notify_info "Cleaned up stale Google Drive mount at $MOUNT_DIR."
+    return 0
+  fi
+
+  wait_for_uploads
+
+  local busy_pids="" busy_csv="" busy_apps=""
+  if command -v fuser >/dev/null 2>&1; then
+    busy_pids=$(fuser -m "$MOUNT_DIR" 2>/dev/null || true)
+  fi
+
+  busy_csv=$(printf '%s\n' "$busy_pids" | grep -oE '[0-9]+' | paste -sd, - || true)
+  if [[ -n "$busy_csv" ]]; then
+    busy_apps=$(ps -o comm= -p "$busy_csv" 2>/dev/null | sort -u | paste -sd', ' - || true)
+    notify_error "Cannot unmount $MOUNT_DIR while in use by: ${busy_apps:-another program}."$'\n'"Please close VLC / File Manager tabs using ~/GDrive first."
+    exit 1
+  fi
+
+  fusermount3 -u "$MOUNT_DIR"
+
+  # Wait briefly for rclone daemon to flush cache metadata and remove socket.
+  for _ in {1..10}; do
+    if ! is_fuse_mounted && [[ ! -S "$RC_SOCK" ]]; then
+      break
+    fi
+    sleep 0.5
+  done
+  rm -f "$RC_SOCK"
+
+  notify_info "Google Drive safely unmounted from $MOUNT_DIR."
+}
+
+cmd_status() {
+  if ! is_fuse_mounted; then
+    printf 'Status: Not mounted (%s)\n' "$MOUNT_DIR"
+    return 0
+  fi
+
+  if ! timeout 3 stat "$MOUNT_DIR" >/dev/null 2>&1; then
+    printf 'Status: Stale/broken mount at %s (run gdrive-unmount to clean up)\n' "$MOUNT_DIR"
+    return 1
+  fi
+
+  printf 'Status: Mounted at %s\n' "$MOUNT_DIR"
+  local stats
+  if stats=$(query_vfs_stats); then
+    jq -r '.diskCache | "Cache used: \((.bytesUsed / 1048576) | floor) MiB (\(.files) cached entries)\nUploads active: \(.uploadsInProgress // 0), queued: \(.uploadsQueued // 0)"' <<<"$stats"
+  fi
+}
+
+cmd_clear_cache() {
+  if is_fuse_mounted; then
+    cmd_unmount
+  fi
+
+  if is_fuse_mounted; then
+    notify_error "Cannot clear cache while $MOUNT_DIR is still mounted."
+    exit 1
+  fi
+
+  # Ensure the rclone mount daemon has fully exited before deleting cache files.
+  for _ in {1..10}; do
+    if ! pgrep -u "$UID" -f "[r]clone mount ${REMOTE_NAME}:" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  if pgrep -u "$UID" -f "[r]clone mount ${REMOTE_NAME}:" >/dev/null 2>&1; then
+    notify_error "rclone mount process is still exiting. Please wait a moment and try again."
+    exit 1
+  fi
+
+  local targets=() dir freed=""
+  for dir in "$CACHE_DIR/vfs" "$CACHE_DIR/vfsMeta"; do
+    if [[ -e "$dir" ]]; then
+      targets+=("$dir")
+    fi
+  done
+
+  if (( ${#targets[@]} == 0 )); then
+    notify_info "VFS cache is already empty."
+    return 0
+  fi
+
+  freed=$(du -shc "${targets[@]}" 2>/dev/null | awk 'END {print $1}' || true)
+  rm -rf "${targets[@]}"
+  notify_info "Cleared VFS cache (${freed:-0} freed)."
+}
+
+get_active_cache_limit() {
+  local running_limit
+  running_limit=$(
+    pgrep -u "$UID" -a -f "[r]clone mount ${REMOTE_NAME}:" 2>/dev/null \
+      | sed -n 's/.*--vfs-cache-max-size \([^ ]*\).*/\1/p' \
+      | head -n 1 || true
+  )
+  printf '%s\n' "${running_limit:-$CACHE_MAX_SIZE}"
+}
+
+resolve_precache_file() {
+  local raw_path="${1:-}" mount_real resolved_path
+
+  if [[ -z "$raw_path" ]]; then
+    if ! has_gui || ! command -v zenity >/dev/null 2>&1; then
+      notify_error "Please pass a movie file path: gdrive-precache ~/GDrive/path/to/Movie.mkv"
+      return 1
+    fi
+    raw_path=$(zenity --file-selection --title="Select movie to pre-cache" --filename="$MOUNT_DIR/" 2>/dev/null) || {
+      printf 'Pre-cache cancelled.\n' >&2
+      return 2
+    }
+  fi
+
+  mount_real=$(realpath "$MOUNT_DIR")
+  if [[ -e "$raw_path" ]]; then
+    resolved_path=$(realpath "$raw_path")
+  elif [[ -e "$MOUNT_DIR/$raw_path" ]]; then
+    resolved_path=$(realpath "$MOUNT_DIR/$raw_path")
+  else
+    notify_error "File not found: $raw_path"
+    return 1
+  fi
+
+  if [[ "$resolved_path" != "$mount_real/"* ]]; then
+    notify_error "Selected file is not inside $MOUNT_DIR: $resolved_path"
+    return 1
+  fi
+
+  if [[ ! -f "$resolved_path" ]]; then
+    notify_error "Not a regular file: $resolved_path"
+    return 1
+  fi
+
+  printf '%s\n' "$resolved_path"
+}
+
+ensure_cache_capacity() {
+  local target_file="$1"
+  local file_bytes active_limit limit_bytes threshold file_human rec_gib reply
+
+  file_bytes=$(stat -c '%s' "$target_file")
+  active_limit=$(get_active_cache_limit)
+  limit_bytes=$(numfmt --from=iec --invalid=ignore "${active_limit%i}" || echo 0)
+  (( limit_bytes > 0 )) || return 0
+
+  threshold=$(( limit_bytes * 90 / 100 ))
+  (( file_bytes >= threshold )) || return 0
+
+  file_human=$(numfmt --to=iec-i --suffix=B "$file_bytes")
+  rec_gib=$(( (file_bytes / 1073741824) + 2 ))
+
+  printf 'Warning: "%s" is %s (active VFS cache limit: %s).\n' \
+    "$(basename "$target_file")" "$file_human" "$active_limit" >&2
+  printf 'If pre-caching finishes before VLC opens it, rclone may evict it from the cache.\n' >&2
+
+  if [[ ! -t 0 ]]; then
+    return 0
+  fi
+
+  read -r -p "Temporarily remount with ${rec_gib}G cache limit now? [y/N]: " reply || reply=""
+  if [[ "$reply" =~ ^[Yy]$ ]]; then
+    cmd_unmount
+    CACHE_MAX_SIZE="${rec_gib}G" cmd_mount
+  fi
+}
+
+is_subtitle_ext() {
+  case "${1,,}" in
+    *.srt|*.ass|*.ssa|*.sub|*.vtt) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+precache_matching_subtitles() {
+  local target_file="$1"
+  local movie_dir movie_base movie_stem sub_count=0 entry sub_dir
+
+  movie_dir=$(dirname "$target_file")
+  movie_base=$(basename "$target_file")
+  movie_stem="${movie_base%.*}"
+
+  # Match sidecar subtitles starting with the movie filename stem (literal match).
+  while IFS= read -r -d '' entry; do
+    local entry_base
+    entry_base=$(basename "$entry")
+    if [[ "${entry_base,,}" == "${movie_stem,,}"* ]] && is_subtitle_ext "$entry_base"; then
+      cat "$entry" >/dev/null
+      ((sub_count += 1))
+    fi
+  done < <(find "$movie_dir" -maxdepth 1 -type f -print0 2>/dev/null)
+
+  for sub_dir in "$movie_dir/Subs" "$movie_dir/subs" "$movie_dir/Subtitles" "$movie_dir/subtitles"; do
+    [[ -d "$sub_dir" ]] || continue
+    while IFS= read -r -d '' entry; do
+      if is_subtitle_ext "$entry"; then
+        cat "$entry" >/dev/null
+        ((sub_count += 1))
+      fi
+    done < <(find "$sub_dir" -maxdepth 2 -type f -print0 2>/dev/null)
+  done
+
+  if (( sub_count > 0 )); then
+    printf 'Pre-cached %d matching subtitle file(s).\n' "$sub_count"
+  fi
+}
+
+cmd_precache() {
+  if ! is_mount_healthy; then
+    cmd_mount
+  fi
+
+  local target_file rc=0
+  target_file=$(resolve_precache_file "${1:-}") || rc=$?
+  if (( rc == 2 )); then
+    return 0
+  elif (( rc != 0 )); then
+    return "$rc"
+  fi
+
+  ensure_cache_capacity "$target_file"
+  precache_matching_subtitles "$target_file"
+
+  local movie_name file_bytes file_human tail_bytes=$((4 * 1024 * 1024)) tail_offset=0
+  movie_name=$(basename "$target_file")
+  file_bytes=$(stat -c '%s' "$target_file")
+  if command -v numfmt >/dev/null 2>&1; then
+    file_human=$(numfmt --to=iec-i --suffix=B "$file_bytes")
+  else
+    file_human="${file_bytes} B"
+  fi
+  if (( file_bytes > tail_bytes )); then
+    tail_offset=$(( file_bytes - tail_bytes ))
+  fi
+
+  printf 'Movie: %s (%s)\n' "$movie_name" "$file_human"
+  printf 'Pre-caching into VFS cache (Ctrl+C to stop anytime)...\n'
+  rc=0
+  if command -v python3 >/dev/null 2>&1; then
+    systemd-inhibit --what=idle:sleep --why="Pre-caching $movie_name" python3 - "$target_file" <<'PYEOF' || rc=$?
+import collections
+import os
+import shutil
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
+
+target = sys.argv[1]
+name = os.path.basename(target)
+total = os.path.getsize(target)
+chunk_size = 4 * 1024 * 1024
+tail_size = 4 * 1024 * 1024
+
+def fmt_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+
+def fmt_eta(sec):
+    if sec is None or sec < 0 or sec > 99 * 3600:
+        return "--:--"
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m:02d}m{s:02d}s"
+
+def fit_label(label, max_len):
+    if max_len < 6:
+        return ""
+    if len(label) <= max_len:
+        return label
+    keep = max_len - 3
+    head = max(keep - 6, keep // 2)
+    tail = keep - head
+    return f"{label[:head]}...{label[-tail:]}" if tail > 0 else f"{label[:keep]}..."
+
+def render(stats):
+    cols = shutil.get_terminal_size((100, 24)).columns
+    avail = cols - len(stats) - 4
+    prefix = f"[{fit_label(name, avail)}] " if avail >= 10 else ""
+    sys.stderr.write(f"\r\033[K{prefix}{stats}")
+    sys.stderr.flush()
+
+try:
+    if total > tail_size:
+        tail_offset = total - tail_size
+        pos = tail_offset
+        render(f"Tail metadata: 0.0 MiB / {fmt_bytes(tail_size)}")
+        while pos < total:
+            try:
+                with open(target, "rb", buffering=0) as f:
+                    f.seek(pos)
+                    while pos < total:
+                        data = f.read(1024 * 1024)
+                        if not data:
+                            break
+                        pos += len(data)
+                        done = pos - tail_offset
+                        render(f"Tail metadata: {fmt_bytes(done)} / {fmt_bytes(tail_size)}")
+            except OSError as exc:
+                sys.stderr.write(f"\nInterrupted ({exc}), retrying tail pre-cache in 3s...\n")
+                time.sleep(3)
+        sys.stderr.write("\nTail metadata cached. Continuing sequential pre-cache (safe to open in VLC once buffered)...\n")
+
+    pos = 0
+    total_str = fmt_bytes(total)
+    samples = collections.deque([(time.monotonic(), 0)])
+    last_draw = 0.0
+
+    while pos < total:
+        try:
+            with open(target, "rb", buffering=0) as f:
+                f.seek(pos)
+                while pos < total:
+                    data = f.read(chunk_size)
+                    if not data:
+                        break
+                    pos += len(data)
+                    now = time.monotonic()
+                    samples.append((now, pos))
+                    while len(samples) > 2 and now - samples[0][0] > 10.0:
+                        samples.popleft()
+                    if now - last_draw >= 0.5 or pos >= total:
+                        last_draw = now
+                        dt = now - samples[0][0]
+                        speed = (pos - samples[0][1]) / dt if dt > 0 else 0.0
+                        pct = (pos / total * 100.0) if total else 100.0
+                        eta = ((total - pos) / speed) if speed > 0 else None
+                        render(f"{fmt_bytes(pos)} / {total_str} ({pct:5.1f}%) | {fmt_bytes(speed)}/s | ETA {fmt_eta(eta)}")
+        except OSError as exc:
+            sys.stderr.write(f"\nInterrupted at {fmt_bytes(pos)} ({exc}), resuming in 3s...\n")
+            time.sleep(3)
+            samples = collections.deque([(time.monotonic(), pos)])
+
+    sys.stderr.write("\n")
+except KeyboardInterrupt:
+    sys.stderr.write("\n")
+    sys.exit(130)
+PYEOF
+  else
+    systemd-inhibit --what=idle:sleep --why="Pre-caching $movie_name" bash -c '
+      trap "exit 130" INT TERM
+      target="$1"
+      tail_offset="$2"
+      if (( tail_offset > 0 )); then
+        echo "Pre-caching file tail metadata (last 4 MiB) for instant VLC startup..."
+        until dd if="$target" of=/dev/null bs=1M iflag=skip_bytes skip="$tail_offset" status=none; do
+          echo "Interrupted, retrying tail pre-cache in 3s..."
+          sleep 3 || exit 130
+        done
+        echo "Tail metadata cached. Continuing sequential pre-cache (safe to open in VLC once buffered)..."
+      fi
+      until dd if="$target" of=/dev/null bs=4M status=progress; do
+        echo "Interrupted, resuming pre-cache in 3s..."
+        sleep 3 || exit 130
+      done
+    ' _ "$target_file" "$tail_offset" || rc=$?
+  fi
+
+  if (( rc == 0 )); then
+    notify_info "Pre-cache complete: $(basename "$target_file") — ready to watch in VLC."
+  fi
+  return "$rc"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  gdrive-mount [--open]     Mount Google Drive at ~/GDrive (--open opens in Files)
+  gdrive-unmount            Flush uploads and safely unmount ~/GDrive
+  gdrive-status             Show current mount and VFS cache status
+  gdrive-clear-cache        Safely unmount (if mounted) and delete VFS cache
+  gdrive-precache [file]    Pre-cache a movie (+ matching subtitles) into VFS cache
+  gdrive-movies <command>   Run mount, unmount, status, clear-cache, or precache
+EOF
+}
+
+main() {
+  local invoker cmd
+  invoker="$(basename "$0")"
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    return 0
+  fi
+
+  case "$invoker" in
+    gdrive-unmount)     cmd="unmount" ;;
+    gdrive-status)      cmd="status" ;;
+    gdrive-clear-cache) cmd="clear-cache" ;;
+    gdrive-precache)    cmd="precache" ;;
+    gdrive-mount)       cmd="mount" ;;
+    *)
+      cmd="${1:-mount}"
+      shift || true
+      ;;
+  esac
+
+  case "$cmd" in
+    mount)       cmd_mount "${1:-}" ;;
+    unmount)     cmd_unmount ;;
+    status)      cmd_status ;;
+    clear-cache) cmd_clear_cache ;;
+    precache)    cmd_precache "${1:-}" ;;
+    -h|--help|help) usage ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
