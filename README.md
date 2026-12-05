@@ -44,7 +44,7 @@ cd gdrive-vlc-streaming
 ./install.sh
 ```
 
-This installs `gdrive-movies` and its command symlinks (`gdrive-mount`, `gdrive-unmount`, `gdrive-status`, `gdrive-precache`, `gdrive-clear-cache`) into `~/.local/bin`, plus desktop launchers into `~/.local/share/applications`.
+This installs `gdrive-movies` and its command symlinks (`gdrive-mount`, `gdrive-unmount`, `gdrive-status`, `gdrive-precache`, `gdrive-clear-cache`) into `~/.local/bin`, custom SVG icons into `~/.local/share/icons/hicolor/scalable/apps`, and desktop launchers into `~/.local/share/applications`.
 
 To uninstall later:
 

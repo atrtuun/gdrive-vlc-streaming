@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EBF1F8"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#15803D"/>
+    </linearGradient>
+    <clipPath id="drive-clip">
+      <path d="M 53 27 L 67 27 Q 72 27 74.5 31.33 L 93.5 64.27 Q 96 68.6 93.5 72.93 L 86.5 85.07 Q 84 89.4 79 89.4 L 41 89.4 Q 36 89.4 33.5 85.07 L 26.5 72.93 Q 24 68.6 26.5 64.27 L 45.5 31.33 Q 48 27 53 27 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect x="10" y="13" width="108" height="108" rx="26" fill="#0F172A" opacity="0.16"/>
+  <rect x="10" y="10" width="108" height="108" rx="26" fill="url(#bg)" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <g transform="translate(0, 3)" clip-path="url(#drive-clip)">
+    <polygon points="48,27 72,27 96,68.6 84,89.4 72,68.6 60,47.8" fill="#FFBA00"/>
+    <polygon points="48,27 60,47.8 48,68.6 36,89.4 24,68.6" fill="#00AC47"/>
+    <polygon points="24,68.6 96,68.6 84,89.4 36,89.4" fill="#2684FC"/>
+    <polygon points="48,27 72,27 60,47.8" fill="#00832D"/>
+    <polygon points="24,68.6 48,68.6 36,89.4" fill="#0066DA"/>
+    <polygon points="72,68.6 96,68.6 84,89.4" fill="#EA4335"/>
+  </g>
+
+  <circle cx="95" cy="95" r="23" fill="#FFFFFF"/>
+  <circle cx="95" cy="95" r="19.5" fill="url(#badge)"/>
+  <path d="M 90 86.5 L 104.5 95 L 90 103.5 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>
