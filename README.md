@@ -34,7 +34,17 @@ Install [rclone](https://rclone.org/install/) and create a remote named `gdrive`
 rclone config
 ```
 
-Choose `n` (New remote) → name it `gdrive` → select **Google Drive** → follow the OAuth prompts.
+Choose `n` (New remote) → name it `gdrive` → select **Google Drive** → enter your own `client_id` and `client_secret` → follow the OAuth prompts.
+
+> [!IMPORTANT]
+> **Use your own Google Cloud OAuth Client ID:** Google Drive uses OAuth 2.0 authentication, and `rclone`'s built-in shared OAuth Client ID is being retired during 2026. Instead of leaving `client_id` and `client_secret` blank, create your own Google Cloud Project and credentials (this also avoids shared API rate limits):
+>
+> 1. In the [Google Cloud Console](https://console.cloud.google.com/), create a new project and enable the **Google Drive API** (**APIs & Services → Library**).
+> 2. Configure the **OAuth consent screen** (**External**) and add your Google account under **Test users** *(note: refresh tokens in Testing mode expire every 7 days unless the app is published)*.
+> 3. Under **APIs & Services → Credentials**, create an **OAuth client ID** with application type **Desktop app**, then copy the generated **Client ID** and **Client Secret**.
+> 4. Paste them when `rclone config` prompts for `client_id` and `client_secret`. If migrating an existing `gdrive` remote, run `rclone config` → `e` (Edit), set both values, and answer **Y** when asked to refresh the token.
+>
+> See the official [rclone guide for making your own `client_id`](https://rclone.org/drive/#making-your-own-client-id) for detailed steps.
 
 ### 2. Install `gdrive-vlc-streaming`
 
